@@ -223,6 +223,8 @@
     function setStatus(phase, detail = '') {
       state.phase = phase;
       const key = ['idle','unavailable','importing','initializing','querying','cancelled','stale','timeout','engineMissing','saved'].includes(phase) ? phase : 'error';
+      // Improvement 2: keep the note on how the current tables were loaded (built or from the cache).
+      if (!detail && key==='idle' && state.result && state.loadInfo) detail = t(state.loadInfo.cache==='hit'?'snapshotCached':state.loadInfo.cache==='off'?'snapshotNoCache':'snapshotBuilt',{ms:fmt(state.loadInfo.ms)});
       status.textContent = (key==='idle'&&state.result?'':t(key))+(detail ? ' '+detail : '');
       status.classList.toggle('sql-status-error', ['error','timeout','engineMissing'].includes(key));
     }
@@ -286,7 +288,7 @@
       showQuestions();showSchema(); showSelection(); renderResult(); setStatus(state.phase);setBusy(state.busy);
     }
     function invalidate() {
-      state.token++; state.client?.cancel(); state.loadedKey = null; state.context = null; state.result = null; state.page = 0; state.invalidated = true;
+      state.token++; state.client?.cancel(); state.loadedKey = null; state.loadInfo = null; state.context = null; state.result = null; state.page = 0; state.invalidated = true;
       setBusy(false);showSelection();renderResult();setStatus('stale');
     }
     function refresh() {
@@ -321,12 +323,11 @@
       state.result=null;state.page=0;renderResult();setBusy(true);setStatus('initializing');
       try {
         if (!state.client) state.client=api.create({onStatus:progress,timeoutMs:10000});
-        let loadNote='';
         if (state.loadedKey !== context.key) {
           const loaded=await state.client.setData({records:context.records,catalogs:context.catalogs,exact_membership:context.exact_membership,evidence:context.evidence,key:context.key});
           if(token!==state.token)return;
           state.loadedKey=context.key;
-          if(loaded&&Number.isFinite(loaded.importMs))loadNote=t(loaded.cache==='hit'?'snapshotCached':loaded.cache==='off'?'snapshotNoCache':'snapshotBuilt',{ms:fmt(loaded.importMs)});
+          state.loadInfo=loaded&&Number.isFinite(loaded.importMs)?{cache:loaded.cache,ms:loaded.importMs}:null;
         }
         setStatus('querying');const result=await state.client.query(sql);
         if(token!==state.token||state.destroyed)return;
@@ -334,7 +335,7 @@
         if(latest?.key!==context.key || latest?.ready===false){invalidate();return;}
         state.result={...result,sql:result.sql||sql,guided:copy(guided),evidence:copy(result.evidence||context.evidence),selectionKey:result.selectionKey||context.key,selectionLabel:context.selectionLabel||'',created_utc:new Date().toISOString()};
         $('.sql-exact-table').open=!guided||guided.question==='records';
-        state.invalidated=false;setBusy(false);renderResult();setStatus('idle',loadNote);
+        state.invalidated=false;setBusy(false);renderResult();setStatus('idle');
         options.onResult?.(resultEvidence());
       } catch(error) {
         if(token!==state.token||state.destroyed)return;
@@ -346,7 +347,7 @@
       } finally {if(token===state.token&&!state.destroyed)setBusy(false);}
     }
     function cancel() {
-      state.token++;state.client?.cancel();state.loadedKey=null;state.result=null;
+      state.token++;state.client?.cancel();state.loadedKey=null;state.loadInfo=null;state.result=null;
       setBusy(false);renderResult();setStatus('cancelled');
     }
     function runGuided(question=state.question){
