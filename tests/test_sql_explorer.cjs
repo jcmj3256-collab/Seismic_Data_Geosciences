@@ -24,6 +24,13 @@ async function main(){
     for(const query of ['INSERT INTO records(row_no) VALUES(4)','SELECT 1; UPDATE records SET mag=7','WITH x AS(SELECT 1) DELETE FROM records'])assert.throws(()=>Q.execute(handle.db,query));
     assert.equal(Q.execute(handle.db,'SELECT COUNT(*) FROM records').rows[0][0],3);
   });
+  await test('improvement: indexes on mag_type and mag, and EXPLAIN QUERY PLAN is allowed read-only',()=>{
+    const plan=Q.execute(handle.db,"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM records WHERE mag_type = 'mb'");
+    assert(plan.rows.some(r=>String(r[r.length-1]).includes('records_mag_type')));
+    assert(Q.execute(handle.db,'EXPLAIN QUERY PLAN SELECT * FROM records WHERE mag >= 3').rows.some(r=>String(r[r.length-1]).includes('records_mag')));
+    for(const query of ['EXPLAIN DELETE FROM records','EXPLAIN QUERY PLAN DELETE FROM records','EXPLAIN SELECT 1','EXPLAIN QUERY PLAN SELECT 1; DELETE FROM records'])assert.throws(()=>Q.execute(handle.db,query));
+    assert.equal(Q.execute(handle.db,"SELECT COUNT(*) FROM records WHERE mag_type = 'mb'").rows[0][0],1);
+  });
   await test('result limit is explicit and zero-row queries retain column names',()=>{
     const result=Q.execute(handle.db,'SELECT record_key FROM records ORDER BY row_no',{limit:2});assert.equal(result.rowCount,2);assert(result.truncated);assert.equal(result.limit,2);
     assert.deepEqual(Q.execute(handle.db,'SELECT mag FROM records WHERE 0').columns,['mag']);assert.deepEqual(Q.execute(handle.db,'SELECT mag FROM records WHERE 0').rows,[]);

@@ -33,11 +33,16 @@
       const word=input.slice(i).match(/^[A-Za-z_][A-Za-z_0-9]*/);
       if(word){words.push(word[0].toUpperCase());i+=word[0].length;}else i++;
     }
-    if(!['SELECT','WITH'].includes(words[0]))throw error('Only SELECT or WITH queries are available.','SQL_READ_ONLY');
+    // Improvement: EXPLAIN QUERY PLAN is read-only and shows how SQLite runs a query (scan vs. index search).
+    const plan=words[0]==='EXPLAIN'&&words[1]==='QUERY'&&words[2]==='PLAN';
+    if(!['SELECT','WITH'].includes(words[plan?3:0]))throw error('Only SELECT or WITH queries are available (optionally preceded by EXPLAIN QUERY PLAN).','SQL_READ_ONLY');
     const forbidden=new Set(['PRAGMA','ATTACH','DETACH','INSERT','UPDATE','DELETE','DROP','ALTER','CREATE','VACUUM','ANALYZE','REINDEX','LOAD_EXTENSION','WRITEFILE','READFILE']);
     if(words.some(word=>forbidden.has(word)))throw error('This explorer accepts read-only queries only.','SQL_READ_ONLY');
-    return input.slice(0,end).trim();
+    const sql=input.slice(0,end).trim();
+    if(plan)planQueries.add(sql);
+    return sql;
   }
+  const planQueries=new Set();
   function scalar(value,type){
     if(value===null||value===undefined)return null;
     if(type==='REAL'||type==='INTEGER'){
@@ -101,6 +106,9 @@
       }
       db.run('COMMIT');
       db.run('CREATE INDEX records_catalogue ON records(catalogue_id); CREATE INDEX records_year ON records(year);');
+      // Improvement: indexes for the columns the examples and guided questions filter on
+      // (mag_type = 'mww', mag >= x) and for the exact-copy membership join.
+      db.run('CREATE INDEX records_mag_type ON records(mag_type); CREATE INDEX records_mag ON records(mag); CREATE INDEX membership_representative ON exact_membership(representative_key, group_key);');
       db.run('PRAGMA query_only=ON;');
       const metadata={recordCount:payload.records.length,catalogueCount:payload.catalogs.length,selectionKey:String(payload.key??''),importMs:Date.now()-started,
         engine:'SQLite via sql.js '+version,countUnit:payload.evidence?.count_unit??'source_records',exactMembershipCount:members.length,
@@ -111,7 +119,8 @@
   }
   function execute(database,query,options={}){
     const sql=validateSQL(query),limit=Number.isInteger(options.limit)&&options.limit>0?Math.min(options.limit,defaultLimit):defaultLimit;
-    const started=Date.now(),statement=database.prepare('SELECT * FROM (\n'+sql+'\n) AS explorer_result LIMIT '+(limit+1));
+    const plan=planQueries.delete(sql);
+    const started=Date.now(),statement=database.prepare(plan?sql:'SELECT * FROM (\n'+sql+'\n) AS explorer_result LIMIT '+(limit+1));
     const rows=[];let columns;
     try{
       columns=statement.getColumnNames();let bytes=0;
