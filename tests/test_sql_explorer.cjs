@@ -31,6 +31,26 @@ async function main(){
     for(const query of ['EXPLAIN DELETE FROM records','EXPLAIN QUERY PLAN DELETE FROM records','EXPLAIN SELECT 1','EXPLAIN QUERY PLAN SELECT 1; DELETE FROM records'])assert.throws(()=>Q.execute(handle.db,query));
     assert.equal(Q.execute(handle.db,"SELECT COUNT(*) FROM records WHERE mag_type = 'mb'").rows[0][0],1);
   });
+  await test('improvement 2: cached snapshot reopens read-only with the same answers and rejects a different selection',async()=>{
+    const payload={key:'one',evidence:{selection:{mag:4},result:{ordered_event_ids:['a','b']},created_utc:'2026-01-01T00:00:00Z'},catalogs:[{id:'k'}],records:[{record_key:'a',catalogue_id:'k',mag:6.1,mag_type:'mww'},{record_key:'b',catalogue_id:'k',mag:4,mag_type:'mb'}]};
+    const key=await Q.fingerprint(payload);
+    assert.equal(key,await Q.fingerprint({...payload,key:'other',evidence:{...payload.evidence,created_utc:'2027-01-01T00:00:00Z',view_url:'x'}}));
+    assert.notEqual(key,await Q.fingerprint({...payload,evidence:{...payload.evidence,selection:{mag:5}}}));
+    assert.notEqual(key,await Q.fingerprint({...payload,records:[payload.records[0]]}));
+    await assert.rejects(Q.fingerprint({...payload,evidence:null}),e=>e.code==='SQL_CACHE');
+    const built=await Q.createDatabase(SQL,payload),bytes=Q.exportDatabase(built.db);
+    assert.throws(()=>built.db.run('DELETE FROM records'),/readonly/);
+    const {evidence,...stored}=built.metadata,entry={format:Q.cacheFormat,version:Q.version,metadata:stored};
+    const cached=Q.openCachedDatabase(SQL,bytes,entry,{...payload,key:'two',evidence:{n:2}});
+    const sql="SELECT record_key, mag FROM records WHERE mag_type = 'mww'";
+    assert.deepEqual(Q.execute(cached.db,sql).rows,Q.execute(built.db,sql).rows);
+    assert.equal(cached.metadata.cache,'hit');assert.equal(cached.metadata.selectionKey,'two');assert.deepEqual(cached.metadata.evidence,{n:2});
+    assert.throws(()=>cached.db.run('DELETE FROM records'),/readonly/);
+    assert.throws(()=>Q.openCachedDatabase(SQL,bytes,entry,{...payload,records:[payload.records[0]]}),e=>e.code==='SQL_CACHE');
+    assert.throws(()=>Q.openCachedDatabase(SQL,bytes,entry,{...payload,records:[payload.records[0],{...payload.records[1],mag:4.1}]}),e=>e.code==='SQL_CACHE');
+    assert.throws(()=>Q.openCachedDatabase(SQL,bytes,{...entry,format:'old'},payload),e=>e.code==='SQL_CACHE');
+    built.db.close();cached.db.close();
+  });
   await test('result limit is explicit and zero-row queries retain column names',()=>{
     const result=Q.execute(handle.db,'SELECT record_key FROM records ORDER BY row_no',{limit:2});assert.equal(result.rowCount,2);assert(result.truncated);assert.equal(result.limit,2);
     assert.deepEqual(Q.execute(handle.db,'SELECT mag FROM records WHERE 0').columns,['mag']);assert.deepEqual(Q.execute(handle.db,'SELECT mag FROM records WHERE 0').rows,[]);

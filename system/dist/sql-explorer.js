@@ -14,7 +14,7 @@
 
   // A scanner, rather than splitting on semicolons, preserves literal strings and
   // comments. SQLite query_only and the derived-table wrapper are additional guards.
-  function validateSQL(input){
+  function scanSQL(input){
     if(typeof input!=='string'||!input.trim())throw error('Enter one SELECT query.','SQL_INVALID');
     if(input.length>20000)throw error('SQL is limited to 20,000 characters.','SQL_INVALID');
     let i=0,end=input.length,terminated=false;const words=[];
@@ -38,11 +38,9 @@
     if(!['SELECT','WITH'].includes(words[plan?3:0]))throw error('Only SELECT or WITH queries are available (optionally preceded by EXPLAIN QUERY PLAN).','SQL_READ_ONLY');
     const forbidden=new Set(['PRAGMA','ATTACH','DETACH','INSERT','UPDATE','DELETE','DROP','ALTER','CREATE','VACUUM','ANALYZE','REINDEX','LOAD_EXTENSION','WRITEFILE','READFILE']);
     if(words.some(word=>forbidden.has(word)))throw error('This explorer accepts read-only queries only.','SQL_READ_ONLY');
-    const sql=input.slice(0,end).trim();
-    if(plan)planQueries.add(sql);
-    return sql;
+    return {sql:input.slice(0,end).trim(),plan};
   }
-  const planQueries=new Set();
+  function validateSQL(input){return scanSQL(input).sql;}
   function scalar(value,type){
     if(value===null||value===undefined)return null;
     if(type==='REAL'||type==='INTEGER'){
@@ -117,9 +115,57 @@
       onProgress({phase:'ready',loaded:payload.records.length,total:payload.records.length});return {db,metadata};
     }catch(exc){db.close();throw exc;}
   }
+  // Improvement 2: browser cache. The finished SQLite file is stored in IndexedDB under a
+  // fingerprint of the exact rows, so the same selection opens without rebuilding the tables.
+  const cacheFormat='seismic-sql-cache/2';
+  // The key is a SHA-256 of what defines the selection: the evidence document the page already
+  // builds (source-file hashes, filters, geography, grouping and the ordered event identifiers),
+  // the catalogue rows and the counts. Volatile fields (creation time, page URL) are left out.
+  const volatile=(name,value)=>name==='created_utc'||name==='view_url'?undefined:value;
+  async function fingerprint(payload){
+    if(!payload||!Array.isArray(payload.records)||!Array.isArray(payload.catalogs))throw error('The query snapshot is unavailable.','SQL_DATA');
+    if(!payload.evidence||typeof payload.evidence!=='object')throw error('No selection evidence to identify the snapshot.','SQL_CACHE');
+    const text=JSON.stringify([cacheFormat,version,payload.records.length,payload.exact_membership?.length??0,payload.catalogs.map(projectCatalog),payload.evidence],volatile);
+    const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+    return cacheFormat+':'+[...new Uint8Array(digest)].map(v=>v.toString(16).padStart(2,'0')).join('');
+  }
+  // On top of the key, a cached file must match the selection's counts and a spread sample of rows.
+  function sampleMatches(db,payload,samples=64){
+    const n=payload.records.length;if(!n)return true;
+    const statement=db.prepare('SELECT * FROM records WHERE row_no = ?');
+    try{
+      for(let s=0;s<Math.min(samples,n);s++){
+        const i=Math.floor(s*(n-1)/Math.max(1,Math.min(samples,n)-1));
+        statement.bind([i+1]);if(!statement.step())return false;
+        const stored=statement.get(),expected=projectRecord(payload.records[i],i);statement.reset();
+        if(JSON.stringify(stored)!==JSON.stringify(expected))return false;
+      }
+    }finally{statement.free();}
+    return true;
+  }
+  // sql.js reopens the database inside export(), which resets connection settings: restore them.
+  function exportDatabase(db){
+    const bytes=db.export();
+    db.run('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA query_only=ON;');
+    return bytes;
+  }
+  function openCachedDatabase(SQL,bytes,cached,payload){
+    if(!(bytes instanceof Uint8Array)||!cached||cached.format!==cacheFormat||cached.version!==version)throw error('Cache entry is not compatible.','SQL_CACHE');
+    const started=Date.now(),db=new SQL.Database(bytes);
+    try{
+      db.run('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;');
+      const count=table=>db.exec('SELECT COUNT(*) FROM '+table)[0].values[0][0];
+      const indexes=new Set(db.exec("SELECT name FROM sqlite_master WHERE type='index'")[0]?.values.map(v=>v[0])??[]);
+      if(count('records')!==payload.records.length||count('catalogs')!==payload.catalogs.length||count('exact_membership')!==(payload.exact_membership?.length??0)
+          ||!['records_catalogue','records_year','records_mag_type','records_mag'].every(name=>indexes.has(name))
+          ||!sampleMatches(db,payload))throw error('Cache entry does not match the selection.','SQL_CACHE');
+      db.run('PRAGMA query_only=ON;');
+      const metadata={...copy(cached.metadata),selectionKey:String(payload.key??''),evidence:copy(payload.evidence),countUnit:payload.evidence?.count_unit??'source_records',importMs:Date.now()-started,cache:'hit'};
+      return {db,metadata};
+    }catch(exc){db.close();throw exc;}
+  }
   function execute(database,query,options={}){
-    const sql=validateSQL(query),limit=Number.isInteger(options.limit)&&options.limit>0?Math.min(options.limit,defaultLimit):defaultLimit;
-    const plan=planQueries.delete(sql);
+    const {sql,plan}=scanSQL(query),limit=Number.isInteger(options.limit)&&options.limit>0?Math.min(options.limit,defaultLimit):defaultLimit;
     const started=Date.now(),statement=database.prepare(plan?sql:'SELECT * FROM (\n'+sql+'\n) AS explorer_result LIMIT '+(limit+1));
     const rows=[];let columns;
     try{
@@ -175,5 +221,5 @@
     }
     return Object.freeze({setData,query,cancel(){stop();status({phase:'cancelled'});},dispose(){stop();disposed=true;status({phase:'closed'});},isReady:()=>ready});
   }
-  return Object.freeze({create,validateSQL,createDatabase,execute,recordColumns,catalogColumns,memberColumns,version,defaultLimit});
+  return Object.freeze({create,validateSQL,createDatabase,execute,fingerprint,exportDatabase,openCachedDatabase,cacheFormat,recordColumns,catalogColumns,memberColumns,version,defaultLimit});
 });
